@@ -1474,6 +1474,79 @@ func TestIntegration(t *testing.T) {
 				})
 			}
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			ctx := context.Background()
+
+			maliciousNamespace := `rs_evil_ns";drop schema public;--`
+			maliciousTable := `rs_evil_table");drop schema public;--`
+			maliciousColumn := `rs_evil_col" text);drop schema public;--`
+			addedColumn := `rs_added_col" text);drop schema public;--`
+
+			maliciousSchema := model.TableSchema{
+				"id":            "string",
+				maliciousColumn: "string",
+			}
+
+			maliciousWarehouse := th.Clone(t, warehouse)
+			maliciousWarehouse.Namespace = maliciousNamespace
+
+			rs := redshift.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, rs.Setup(ctx, maliciousWarehouse, newMockUploader(t, nil, maliciousTable, maliciousSchema, maliciousSchema, whutils.LoadFileTypeCsv)))
+			t.Cleanup(func() {
+				_, _ = db.ExecContext(ctx, `DROP SCHEMA IF EXISTS "`+strings.ReplaceAll(maliciousNamespace, `"`, `""`)+`" CASCADE`)
+			})
+
+			require.NoError(t, rs.CreateSchema(ctx))
+			require.NoError(t, rs.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, rs.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{
+				{Name: addedColumn, Type: "string"},
+			}))
+
+			// The injected `drop schema public` must NOT have executed.
+			var publicExists bool
+			require.NoError(t, db.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public')`,
+			).Scan(&publicExists))
+			require.True(t, publicExists, "public schema must survive - the injection executed")
+
+			// The malicious identifiers must exist verbatim (treated as identifiers).
+			var schemaExists bool
+			require.NoError(t, db.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)`, maliciousNamespace,
+			).Scan(&schemaExists))
+			require.True(t, schemaExists)
+
+			var tableExists bool
+			require.NoError(t, db.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+				maliciousNamespace, maliciousTable,
+			).Scan(&tableExists))
+			require.True(t, tableExists)
+
+			for _, col := range []string{maliciousColumn, addedColumn} {
+				var columnExists bool
+				require.NoError(t, db.QueryRowContext(ctx,
+					`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)`,
+					maliciousNamespace, maliciousTable, col,
+				).Scan(&columnExists))
+				require.True(t, columnExists, "column must exist verbatim: %s", col)
+			}
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, rs.DropTable(ctx, maliciousTable))
+			require.NoError(t, db.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public')`,
+			).Scan(&publicExists))
+			require.True(t, publicExists, "public schema must survive DropTable injection")
+
+			var tableStillExists bool
+			require.NoError(t, db.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+				maliciousNamespace, maliciousTable,
+			).Scan(&tableStillExists))
+			require.False(t, tableStillExists, "malicious table should have been dropped")
+		})
 	})
 
 	t.Run("Connection timeout using password", func(t *testing.T) {

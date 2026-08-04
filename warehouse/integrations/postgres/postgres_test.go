@@ -5,13 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
 	"github.com/ory/dockertest/v3"
@@ -37,7 +35,6 @@ import (
 	"github.com/rudderlabs/rudder-server/testhelper/backendconfigtest"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
-	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/postgres"
 	whth "github.com/rudderlabs/rudder-server/warehouse/integrations/testhelper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
@@ -56,28 +53,6 @@ func TestColumnsWithDataTypesQuotesIdentifiers(t *testing.T) {
 
 	require.Equal(t, `"x"" text);copy (select '') to program 'id>/tmp/rce';--" text`, fragment)
 	require.NotContains(t, fragment, `x" text);`)
-}
-
-func TestCreateTableQuotesSchemaAndTableIdentifiers(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer db.Close()
-
-	namespace := `schema";drop schema public;--`
-	tableName := `events");copy (select '') to program 'id>/tmp/rce';--`
-	pg := postgres.New(config.New(), logger.NOP, stats.NOP)
-	pg.DB = sqlmiddleware.New(db)
-	pg.Namespace = namespace
-
-	mock.ExpectExec(regexp.QuoteMeta(`SET search_path to "schema"";drop schema public;--"`)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(regexp.QuoteMeta(`CREATE TABLE IF NOT EXISTS "schema"";drop schema public;--"."events"");copy (select '') to program 'id>/tmp/rce';--" ( "id" text )`)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-
-	require.NoError(t, pg.CreateTable(context.Background(), tableName, model.TableSchema{
-		"id": model.StringDataType,
-	}))
-	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestIntegration(t *testing.T) {
@@ -1156,66 +1131,75 @@ func TestIntegration(t *testing.T) {
 			require.NotContains(t, fragment, `x" text);`)
 		})
 
-		t.Run("quotes identifiers in create table", func(t *testing.T) {
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
 			ctx := context.Background()
-			tableName := `events");copy (select '') to program 'id>/tmp/rce';--`
-			columnName := `x" text);copy (select '') to program 'id>/tmp/rce';--`
-			maliciousNamespace := `schema";drop schema public;--`
+
+			// Note: Postgres reserves the "pg_" prefix for schema names, so avoid it here.
+			maliciousNamespace := `evil_ns";drop schema public;--`
+			maliciousTable := `evil_table");drop schema public;--`
+			maliciousColumn := `evil_col" text);drop schema public;--`
+			addedColumn := `evil_added_col" text);drop schema public;--`
+
 			maliciousSchema := model.TableSchema{
-				columnName: "string",
-				"id":       "string",
+				"id":            "string",
+				maliciousColumn: "string",
 			}
 
 			maliciousWarehouse := th.Clone(t, warehouse)
 			maliciousWarehouse.Namespace = maliciousNamespace
 
-			loadFiles := []whutils.LoadFile{}
-			mockUploader := mockUploader(t, loadFiles, tableName, maliciousSchema, maliciousSchema)
-
 			pg := postgres.New(config.New(), logger.NOP, stats.NOP)
-			require.NoError(t, pg.Setup(ctx, maliciousWarehouse, mockUploader))
+			require.NoError(t, pg.Setup(ctx, maliciousWarehouse, mockUploader(t, nil, maliciousTable, maliciousSchema, maliciousSchema)))
+
 			require.NoError(t, pg.CreateSchema(ctx))
-			require.NoError(t, pg.CreateTable(ctx, tableName, maliciousSchema))
+			require.NoError(t, pg.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, pg.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{
+				{Name: addedColumn, Type: "string"},
+			}))
 
-			var publicSchemaExists bool
-			err := pg.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public')`).Scan(&publicSchemaExists)
-			require.NoError(t, err)
-			require.True(t, publicSchemaExists)
+			// The injected `drop schema public` must NOT have executed.
+			var publicExists bool
+			require.NoError(t, pg.DB.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public')`,
+			).Scan(&publicExists))
+			require.True(t, publicExists, "public schema must survive - the injection executed")
 
-			var maliciousSchemaExists bool
-			err = pg.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)`, maliciousNamespace).Scan(&maliciousSchemaExists)
-			require.NoError(t, err)
-			require.True(t, maliciousSchemaExists)
+			// The malicious identifiers must exist verbatim (treated as identifiers).
+			var schemaExists bool
+			require.NoError(t, pg.DB.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)`, maliciousNamespace,
+			).Scan(&schemaExists))
+			require.True(t, schemaExists)
 
 			var tableExists bool
-			err = pg.DB.QueryRowContext(ctx, `
-				SELECT EXISTS (
-				  SELECT 1
-				  FROM information_schema.tables
-				  WHERE table_schema = $1
-				    AND table_name = $2
-				)`,
-				maliciousNamespace,
-				tableName,
-			).Scan(&tableExists)
-			require.NoError(t, err)
+			require.NoError(t, pg.DB.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+				maliciousNamespace, maliciousTable,
+			).Scan(&tableExists))
 			require.True(t, tableExists)
 
-			var columnExists bool
-			err = pg.DB.QueryRowContext(ctx, `
-				SELECT EXISTS (
-				  SELECT 1
-				  FROM information_schema.columns
-				  WHERE table_schema = $1
-				    AND table_name = $2
-				    AND column_name = $3
-				)`,
-				maliciousNamespace,
-				tableName,
-				columnName,
-			).Scan(&columnExists)
-			require.NoError(t, err)
-			require.True(t, columnExists)
+			for _, col := range []string{maliciousColumn, addedColumn} {
+				var columnExists bool
+				require.NoError(t, pg.DB.QueryRowContext(ctx,
+					`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)`,
+					maliciousNamespace, maliciousTable, col,
+				).Scan(&columnExists))
+				require.True(t, columnExists, "column must exist verbatim: %s", col)
+			}
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, pg.DropTable(ctx, maliciousTable))
+			require.NoError(t, pg.DB.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public')`,
+			).Scan(&publicExists))
+			require.True(t, publicExists, "public schema must survive DropTable injection")
+
+			var tableStillExists bool
+			require.NoError(t, pg.DB.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+				maliciousNamespace, maliciousTable,
+			).Scan(&tableStillExists))
+			require.False(t, tableStillExists, "malicious table should have been dropped")
 		})
 	})
 

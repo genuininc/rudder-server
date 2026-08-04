@@ -771,6 +771,49 @@ func TestIntegration(t *testing.T) {
 				{"7274e5db-f918-4efe-5322-872f66e235c5", "2022-12-15T06:53:49Z", "", "2022-12-15T06:53:49Z", "", "", ""},
 			})
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			_, err := db.ExecContext(ctx,
+				`IF OBJECT_ID('dbo.victim_secrets','U') IS NOT NULL DROP TABLE dbo.victim_secrets;
+				 CREATE TABLE dbo.victim_secrets (id int);`)
+			require.NoError(t, err)
+
+			dropVictim := `; DROP TABLE dbo.victim_secrets; --`
+			maliciousNamespace := `evil_ns]` + dropVictim
+			maliciousTable := `evil_table]` + dropVictim
+			maliciousColumn := `evil_col] int)` + dropVictim
+			addedColumn := `added_col] int)` + dropVictim
+
+			maliciousSchema := model.TableSchema{"id": "string", maliciousColumn: "string"}
+
+			maliciousWarehouse := warehouse
+			maliciousWarehouse.Namespace = maliciousNamespace
+
+			az := azuresynapse.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, az.Setup(ctx, maliciousWarehouse, newMockUploader(t, nil, maliciousTable, maliciousSchema, maliciousSchema)))
+
+			require.NoError(t, az.CreateSchema(ctx))
+			require.NoError(t, az.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, az.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+			requireCount := func(want int, query string, args ...any) {
+				var n int
+				require.NoError(t, db.QueryRowContext(ctx, query, args...).Scan(&n))
+				require.Equal(t, want, n, "args=%v", args)
+			}
+			// The injection must NOT have executed: the victim table still exists.
+			requireCount(1, `SELECT COUNT(*) FROM sys.objects WHERE name = 'victim_secrets' AND type = 'U'`)
+			// The malicious identifiers must exist verbatim (treated as identifiers).
+			requireCount(1, `SELECT COUNT(*) FROM sys.schemas WHERE name = @p1`, maliciousNamespace)
+			requireCount(1, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = @p1 AND table_name = @p2`, maliciousNamespace, maliciousTable)
+			requireCount(1, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = @p1 AND table_name = @p2 AND column_name = @p3`, maliciousNamespace, maliciousTable, maliciousColumn)
+			requireCount(1, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = @p1 AND table_name = @p2 AND column_name = @p3`, maliciousNamespace, maliciousTable, addedColumn)
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, az.DropTable(ctx, maliciousTable))
+			requireCount(1, `SELECT COUNT(*) FROM sys.objects WHERE name = 'victim_secrets' AND type = 'U'`)
+			requireCount(0, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = @p1 AND table_name = @p2`, maliciousNamespace, maliciousTable)
+		})
 	})
 }
 

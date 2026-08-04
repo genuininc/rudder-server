@@ -1340,6 +1340,38 @@ func TestIntegration(t *testing.T) {
 			require.Equal(t, loadTableStat.RowsInserted, int64(14))
 			require.Equal(t, loadTableStat.RowsUpdated, int64(0))
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			dropVictim := "; drop table " + namespace + ".victim_secrets; --"
+			maliciousTable := "evil_table`)" + dropVictim
+			maliciousColumn := "evil_col` STRING)" + dropVictim
+			addedColumn := "added_col` STRING)" + dropVictim
+			maliciousSchema := model.TableSchema{"id": "string", maliciousColumn: "string"}
+
+			// newMockUploader dereferences loadFiles[0], so pass a non-empty slice.
+			dummyLoadFiles := []whutils.LoadFile{{Location: "dummy.parquet"}}
+			d := deltalake.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, d.Setup(ctx, warehouse, newMockUploader(t, dummyLoadFiles, maliciousTable, maliciousSchema, maliciousSchema, whutils.LoadFileTypeParquet, false, false)))
+
+			require.NoError(t, d.CreateSchema(ctx))
+			_, err := d.DB.ExecContext(ctx, "CREATE TABLE `"+namespace+"`.`victim_secrets` (id INT)")
+			require.NoError(t, err)
+
+			require.NoError(t, d.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, d.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+			victimExists := func() bool {
+				rows, err := d.DB.QueryContext(ctx, "SHOW TABLES IN `"+namespace+"` LIKE 'victim_secrets'")
+				require.NoError(t, err)
+				defer func() { _ = rows.Close() }()
+				return rows.Next()
+			}
+			require.True(t, victimExists(), "victim table must survive - the injection executed")
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, d.DropTable(ctx, maliciousTable))
+			require.True(t, victimExists(), "victim table must survive DropTable injection")
+		})
 	})
 
 	t.Run("Fetch Schema", func(t *testing.T) {

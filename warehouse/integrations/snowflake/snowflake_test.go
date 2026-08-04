@@ -1167,6 +1167,40 @@ func TestIntegration(t *testing.T) {
 			)
 			require.Equal(t, records, whth.DiscardTestRecords())
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			dropVictim := `; drop table ` + namespace + `.victim_secrets; --`
+			maliciousTable := `EVIL_TABLE")` + dropVictim
+			maliciousColumn := `EVIL_COL" text)` + dropVictim
+			addedColumn := `ADDED_COL" text)` + dropVictim
+			maliciousSchema := model.TableSchema{"ID": "string", maliciousColumn: "string"}
+
+			// newMockUploader dereferences loadFiles[0], so pass a non-empty slice.
+			dummyLoadFiles := []whutils.LoadFile{{Location: "dummy.csv.gz"}}
+			sf := snowflake.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, sf.Setup(ctx, warehouse, newMockUploader(t, dummyLoadFiles, maliciousTable, maliciousSchema, maliciousSchema, false, false)))
+
+			require.NoError(t, sf.CreateSchema(ctx))
+			_, err := db.ExecContext(ctx, "CREATE TABLE "+namespace+".victim_secrets (id int)")
+			require.NoError(t, err)
+
+			require.NoError(t, sf.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, sf.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+			victimCount := func() int {
+				var n int
+				require.NoError(t, db.QueryRowContext(ctx,
+					fmt.Sprintf(`SELECT count(*) FROM %s.INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_SCHEMA) = UPPER(?) AND UPPER(TABLE_NAME) = 'VICTIM_SECRETS'`, credentials.Database),
+					namespace,
+				).Scan(&n))
+				return n
+			}
+			require.Equal(t, 1, victimCount(), "victim table must survive - the injection executed")
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, sf.DropTable(ctx, maliciousTable))
+			require.Equal(t, 1, victimCount(), "victim table must survive DropTable injection")
+		})
 	})
 
 	t.Run("Delete By", func(t *testing.T) {

@@ -737,6 +737,60 @@ func TestIntegration(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, schema)
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			_, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+database+".victim_secrets (id String) ENGINE = Memory")
+			require.NoError(t, err)
+
+			dropVictim := "; DROP TABLE " + database + ".victim_secrets; --"
+			maliciousNamespace := `evil_ns"` + dropVictim
+			maliciousTable := `evil_table"` + dropVictim
+			maliciousColumn := `evil_col" String)` + dropVictim
+			addedColumn := `added_col" String)` + dropVictim
+
+			warehouse := model.Warehouse{
+				Namespace:   maliciousNamespace,
+				WorkspaceID: whutils.RandHex(),
+				Destination: backendconfig.DestinationT{
+					Config: map[string]any{
+						"host":     host,
+						"port":     strconv.Itoa(clickhousePort),
+						"database": database,
+						"user":     user,
+						"password": password,
+					},
+				},
+			}
+
+			ch := clickhouse.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, ch.Setup(ctx, warehouse, newMockUploader(t, "", nil, nil)))
+
+			require.NoError(t, ch.CreateSchema(ctx))
+			require.NoError(t, ch.CreateTable(ctx, maliciousTable, model.TableSchema{
+				"id":            "string",
+				"received_at":   "datetime",
+				maliciousColumn: "string",
+			}))
+			require.NoError(t, ch.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+			requireCount := func(want uint64, query string, args ...any) {
+				var n uint64
+				require.NoError(t, db.QueryRowContext(ctx, query, args...).Scan(&n))
+				require.EqualValues(t, want, n, "args=%v", args)
+			}
+			// The injection must NOT have executed: the victim table still exists.
+			requireCount(1, "SELECT count(*) FROM system.tables WHERE database = ? AND name = ?", database, "victim_secrets")
+			// The malicious identifiers must exist verbatim (treated as identifiers).
+			requireCount(1, "SELECT count(*) FROM system.databases WHERE name = ?", maliciousNamespace)
+			requireCount(1, "SELECT count(*) FROM system.tables WHERE database = ? AND name = ?", maliciousNamespace, maliciousTable)
+			requireCount(1, "SELECT count(*) FROM system.columns WHERE database = ? AND table = ? AND name = ?", maliciousNamespace, maliciousTable, maliciousColumn)
+			requireCount(1, "SELECT count(*) FROM system.columns WHERE database = ? AND table = ? AND name = ?", maliciousNamespace, maliciousTable, addedColumn)
+
+			// DropTable must also quote the identifier - a broken drop would inject a second DROP.
+			require.NoError(t, ch.DropTable(ctx, maliciousTable))
+			requireCount(1, "SELECT count(*) FROM system.tables WHERE database = ? AND name = ?", database, "victim_secrets")
+			requireCount(0, "SELECT count(*) FROM system.tables WHERE database = ? AND name = ?", maliciousNamespace, maliciousTable)
+		})
 	})
 
 	t.Run("Load Table round trip", func(t *testing.T) {
