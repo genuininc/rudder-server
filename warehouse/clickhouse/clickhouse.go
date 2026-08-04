@@ -45,6 +45,10 @@ var (
 	commitTimeOutInSeconds      time.Duration
 	loadTableFailureRetries     int
 	numWorkersDownloadLoadFiles int
+	enableDistributedTables     bool
+	baseTablePrefix             string
+	shardKey                    string
+	shardMacroInReplicaPath     bool
 )
 
 var clickhouseDefaultDateTime, _ = time.Parse(time.RFC3339, "1970-01-01 00:00:00")
@@ -250,6 +254,10 @@ func loadConfig() {
 	config.RegisterDurationConfigVariable(600, &commitTimeOutInSeconds, true, time.Second, "Warehouse.clickhouse.commitTimeOutInSeconds")
 	config.RegisterIntConfigVariable(3, &loadTableFailureRetries, true, 1, "Warehouse.clickhouse.loadTableFailureRetries")
 	config.RegisterIntConfigVariable(8, &numWorkersDownloadLoadFiles, true, 1, "Warehouse.clickhouse.numWorkersDownloadLoadFiles")
+	config.RegisterBoolConfigVariable(false, &enableDistributedTables, true, "Warehouse.clickhouse.enableDistributedTables")
+	config.RegisterStringConfigVariable("base_", &baseTablePrefix, true, "Warehouse.clickhouse.baseTablePrefix")
+	config.RegisterStringConfigVariable("cityHash64(id)", &shardKey, true, "Warehouse.clickhouse.shardKey")
+	config.RegisterBoolConfigVariable(false, &shardMacroInReplicaPath, true, "Warehouse.clickhouse.shardMacroInReplicaPath")
 }
 
 /*
@@ -728,6 +736,63 @@ func (ch *HandleT) schemaExists(schemaName string) (exists bool, err error) {
 	return
 }
 
+// cluster returns the clickhouse cluster configured on the destination, empty if there is none
+func (ch *HandleT) cluster() string {
+	return strings.TrimSpace(warehouseutils.GetConfigValue(Cluster, ch.Warehouse))
+}
+
+// clusterClause returns the ON CLUSTER clause for the destination, empty if there is no cluster
+func (ch *HandleT) clusterClause() string {
+	if ch.cluster() == "" {
+		return ""
+	}
+	return fmt.Sprintf(`ON CLUSTER %q`, ch.cluster())
+}
+
+// useDistributedTables reports whether tables should be created as a base table plus a
+// Distributed table on top of it. It needs a cluster to route to, so a destination without
+// one keeps the single table layout regardless of the config flag.
+func (ch *HandleT) useDistributedTables() bool {
+	return enableDistributedTables && ch.cluster() != ""
+}
+
+// baseTable gives the physical, per-shard table backing tableName. Without distributed
+// tables the base table is the table itself, which keeps every caller layout agnostic.
+func (ch *HandleT) baseTable(tableName string) string {
+	if !ch.useDistributedTables() {
+		return tableName
+	}
+	return baseTablePrefix + tableName
+}
+
+// replicaPath is the engine argument pair identifying a table in zookeeper. Without {shard}
+// every shard resolves to the same znode and becomes a replica of the others rather than
+// holding its own slice of the data, so a sharded cluster must include it. It is opt in
+// because it requires a shard macro defined on each node.
+func replicaPath() string {
+	if shardMacroInReplicaPath {
+		return `'/clickhouse/{cluster}/tables/{shard}/{database}/{table}', '{replica}'`
+	}
+	return `'/clickhouse/{cluster}/tables/{database}/{table}', '{replica}'`
+}
+
+// createDistributedTable creates the Distributed table that rudder inserts into, wrapping the
+// base table. It mirrors the base table's structure with AS so the column list is never
+// duplicated, and is a no-op when distributed tables are disabled.
+func (ch *HandleT) createDistributedTable(tableName string) (err error) {
+	if !ch.useDistributedTables() {
+		return nil
+	}
+	sqlStatement := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q.%q %s AS %q.%q ENGINE = Distributed('%s', '%s', '%s', %s)`,
+		ch.Namespace, tableName, ch.clusterClause(),
+		ch.Namespace, ch.baseTable(tableName),
+		ch.cluster(), ch.Namespace, ch.baseTable(tableName), shardKey,
+	)
+	pkgLogger.Infof("CH: Creating distributed table in clickhouse for ch:%s : %v", ch.Warehouse.Destination.ID, sqlStatement)
+	_, err = ch.Db.Exec(sqlStatement)
+	return
+}
+
 // createSchema creates a database in clickhouse
 func (ch *HandleT) createSchema() (err error) {
 	var schemaExists bool
@@ -764,19 +829,19 @@ current behaviour is to replace user  properties with the latest non-null values
 func (ch *HandleT) createUsersTable(name string, columns map[string]string) (err error) {
 	sortKeyFields := []string{"id"}
 	notNullableColumns := []string{"received_at", "id"}
-	clusterClause := ""
+	clusterClause := ch.clusterClause()
 	engine := "AggregatingMergeTree"
 	engineOptions := ""
-	cluster := warehouseutils.GetConfigValue(Cluster, ch.Warehouse)
-	if len(strings.TrimSpace(cluster)) > 0 {
-		clusterClause = fmt.Sprintf(`ON CLUSTER %q`, cluster)
+	if ch.cluster() != "" {
 		engine = fmt.Sprintf(`%s%s`, "Replicated", engine)
-		engineOptions = `'/clickhouse/{cluster}/tables/{database}/{table}', '{replica}'`
+		engineOptions = replicaPath()
 	}
-	sqlStatement := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q.%q %s ( %v )  ENGINE = %s(%s) ORDER BY %s PARTITION BY toDate(%s)`, ch.Namespace, name, clusterClause, ColumnsWithDataTypes(name, columns, notNullableColumns), engine, engineOptions, getSortKeyTuple(sortKeyFields), partitionField)
+	sqlStatement := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q.%q %s ( %v )  ENGINE = %s(%s) ORDER BY %s PARTITION BY toDate(%s)`, ch.Namespace, ch.baseTable(name), clusterClause, ColumnsWithDataTypes(name, columns, notNullableColumns), engine, engineOptions, getSortKeyTuple(sortKeyFields), partitionField)
 	pkgLogger.Infof("CH: Creating table in clickhouse for ch:%s : %v", ch.Warehouse.Destination.ID, sqlStatement)
-	_, err = ch.Db.Exec(sqlStatement)
-	return
+	if _, err = ch.Db.Exec(sqlStatement); err != nil {
+		return err
+	}
+	return ch.createDistributedTable(name)
 }
 
 func getSortKeyTuple(sortKeyFields []string) string {
@@ -806,14 +871,12 @@ func (ch *HandleT) CreateTable(tableName string, columns map[string]string) (err
 	if tableName == warehouseutils.UsersTable {
 		return ch.createUsersTable(tableName, columns)
 	}
-	clusterClause := ""
+	clusterClause := ch.clusterClause()
 	engine := "ReplacingMergeTree"
 	engineOptions := ""
-	cluster := warehouseutils.GetConfigValue(Cluster, ch.Warehouse)
-	if len(strings.TrimSpace(cluster)) > 0 {
-		clusterClause = fmt.Sprintf(`ON CLUSTER %q`, cluster)
+	if ch.cluster() != "" {
 		engine = fmt.Sprintf(`%s%s`, "Replicated", engine)
-		engineOptions = `'/clickhouse/{cluster}/tables/{database}/{table}', '{replica}'`
+		engineOptions = replicaPath()
 	}
 	var orderByClause string
 	if len(sortKeyFields) > 0 {
@@ -825,55 +888,71 @@ func (ch *HandleT) CreateTable(tableName string, columns map[string]string) (err
 		partitionByClause = fmt.Sprintf(`PARTITION BY toDate(%s)`, partitionField)
 	}
 
-	sqlStatement = fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q.%q %s ( %v ) ENGINE = %s(%s) %s %s`, ch.Namespace, tableName, clusterClause, ColumnsWithDataTypes(tableName, columns, sortKeyFields), engine, engineOptions, orderByClause, partitionByClause)
+	sqlStatement = fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q.%q %s ( %v ) ENGINE = %s(%s) %s %s`, ch.Namespace, ch.baseTable(tableName), clusterClause, ColumnsWithDataTypes(tableName, columns, sortKeyFields), engine, engineOptions, orderByClause, partitionByClause)
 
 	pkgLogger.Infof("CH: Creating table in clickhouse for ch:%s : %v", ch.Warehouse.Destination.ID, sqlStatement)
-	_, err = ch.Db.Exec(sqlStatement)
-	return
+	if _, err = ch.Db.Exec(sqlStatement); err != nil {
+		return err
+	}
+	return ch.createDistributedTable(tableName)
 }
 
 func (ch *HandleT) DropTable(tableName string) (err error) {
-	cluster := warehouseutils.GetConfigValue(Cluster, ch.Warehouse)
-	clusterClause := ""
-	if len(strings.TrimSpace(cluster)) > 0 {
-		clusterClause = fmt.Sprintf(`ON CLUSTER %q`, cluster)
+	clusterClause := ch.clusterClause()
+
+	// The Distributed table goes first: dropping the base table out from under it would
+	// leave a table that errors on every read and write.
+	var tables []string
+	if ch.useDistributedTables() {
+		tables = append(tables, tableName)
 	}
-	sqlStatement := fmt.Sprintf(`DROP TABLE %q.%q %s `, ch.Warehouse.Namespace, tableName, clusterClause)
-	_, err = ch.Db.Exec(sqlStatement)
-	return
+	tables = append(tables, ch.baseTable(tableName))
+
+	for _, table := range tables {
+		sqlStatement := fmt.Sprintf(`DROP TABLE %q.%q %s `, ch.Warehouse.Namespace, table, clusterClause)
+		if _, err = ch.Db.Exec(sqlStatement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ch *HandleT) AddColumns(tableName string, columnsInfo []warehouseutils.ColumnInfo) (err error) {
-	var (
-		query         string
-		cluster       string
-		clusterClause string
-	)
+	clusterClause := ch.clusterClause()
 
-	cluster = warehouseutils.GetConfigValue(Cluster, ch.Warehouse)
-	if len(strings.TrimSpace(cluster)) > 0 {
-		clusterClause = fmt.Sprintf(`ON CLUSTER %q`, cluster)
+	// ON CLUSTER only alters the table it names, so the base table and the Distributed table
+	// on top of it have to be altered separately. The base table goes first: once the
+	// Distributed table knows a column it starts forwarding it to the shards, and a shard
+	// whose base table is still missing that column rejects the insert.
+	tables := []string{ch.baseTable(tableName)}
+	if ch.useDistributedTables() {
+		tables = append(tables, tableName)
 	}
 
-	query = fmt.Sprintf(`
+	for _, table := range tables {
+		query := fmt.Sprintf(`
 		ALTER TABLE
 		  %q.%q %s`,
-		ch.Namespace,
-		tableName,
-		clusterClause,
-	)
+			ch.Namespace,
+			table,
+			clusterClause,
+		)
 
-	for _, columnInfo := range columnsInfo {
-		columnType := getClickHouseColumnTypeForSpecificTable(tableName, columnInfo.Name, rudderDataTypesMapToClickHouse[columnInfo.Type], false)
-		query += fmt.Sprintf(` ADD COLUMN IF NOT EXISTS %q %s,`, columnInfo.Name, columnType)
+		for _, columnInfo := range columnsInfo {
+			// the logical table name drives the column type, the physical one only names the target
+			columnType := getClickHouseColumnTypeForSpecificTable(tableName, columnInfo.Name, rudderDataTypesMapToClickHouse[columnInfo.Type], false)
+			query += fmt.Sprintf(` ADD COLUMN IF NOT EXISTS %q %s,`, columnInfo.Name, columnType)
+		}
+
+		query = strings.TrimSuffix(query, ",")
+		query += ";"
+
+		pkgLogger.Infof("CH: Adding columns for destinationID: %s, tableName: %s with query: %v", ch.Warehouse.Destination.ID, table, query)
+		if _, err = ch.Db.Exec(query); err != nil {
+			return err
+		}
 	}
-
-	query = strings.TrimSuffix(query, ",")
-	query += ";"
-
-	pkgLogger.Infof("CH: Adding columns for destinationID: %s, tableName: %s with query: %v", ch.Warehouse.Destination.ID, tableName, query)
-	_, err = ch.Db.Exec(query)
-	return
+	return nil
 }
 
 func (ch *HandleT) CreateSchema() (err error) {
@@ -963,6 +1042,12 @@ func (ch *HandleT) FetchSchema(warehouse warehouseutils.Warehouse) (schema, unre
 		if err != nil {
 			pkgLogger.Errorf("CH: Error in processing fetched schema from clickhouse destination:%v", ch.Warehouse.Destination.ID)
 			return
+		}
+		// Base tables are an implementation detail of the distributed layout. They live in the
+		// same database, so system.columns returns them alongside the Distributed tables, and
+		// reporting them here would have the warehouse treat each one as a table of its own.
+		if ch.useDistributedTables() && strings.HasPrefix(tName, baseTablePrefix) {
+			continue
 		}
 		if _, ok := schema[tName]; !ok {
 			schema[tName] = make(map[string]string)
