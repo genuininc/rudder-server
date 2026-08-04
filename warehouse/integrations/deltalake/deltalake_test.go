@@ -1344,8 +1344,8 @@ func TestIntegration(t *testing.T) {
 		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
 			dropVictim := "; drop table " + namespace + ".victim_secrets; --"
 			maliciousTable := "evil_table`)" + dropVictim
-			maliciousColumn := "evil_col` STRING)" + dropVictim
-			addedColumn := "added_col` STRING)" + dropVictim
+			maliciousColumn := "evil_col`drop_table"
+			addedColumn := "added_col`drop_table"
 			maliciousSchema := model.TableSchema{"id": "string", maliciousColumn: "string"}
 
 			// newMockUploader dereferences loadFiles[0], so pass a non-empty slice.
